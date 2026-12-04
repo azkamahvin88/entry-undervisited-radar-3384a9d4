@@ -6,14 +6,18 @@
 // has lasted long enough to be believed, and (c) staying power (favorites
 // share, session length). A single-day spike, a launch with only 1-3 days of
 // history, or a flat game that "might" take off later are all weak evidence,
-// so they are discounted hard. The score below is a small logistic model
-// whose weights were fitted on the 12 public practice snapshots (2,325
-// eligible games, 68 breakouts); the numbers in MU/SD/W are those fitted
-// constants. A second, separate signal is the whole platform's drift: in a
-// week where nothing broke out the platform's total daily visits barely
-// moved, so when the second half of the window is under 1.075x the first
-// half we answer with an empty list (an empty list scores 1 on a no-breakout
-// week and any pick scores 0).
+// so they are discounted hard. Revision 2 adds six recency/shape features:
+// acceleration (late slope minus whole-window slope), peak recency, the last
+// day's share of the window, the fraction of day-to-day moves that go up,
+// the per-game week-over-week log ratio, and the coefficient of variation of
+// the non-zero days. The score below is a small logistic model whose weights
+// were fitted on the 12 public practice snapshots (2,325 eligible games, 68
+// breakouts); the numbers in MU/SD/W are those fitted constants. A second,
+// separate signal is the whole platform's drift: in a week where nothing
+// broke out the platform's total daily visits barely moved, so when the
+// second half of the window is under 1.075x the first half we answer with
+// an empty list (an empty list scores 1 on a no-breakout week and any pick
+// scores 0).
 //
 // Pure Node.js stdlib, no randomness, no clock, no network. Deterministic:
 // the same input bytes always produce the same output bytes.
@@ -24,11 +28,12 @@ import { join } from "node:path";
 // --- fitted constants (logistic model on the 12 practice snapshots) --------
 // Feature order: log_last3, log_last, b, b7, med, noise, fav, sess,
 // log_age, nz, spike, log_visits, log_need_ratio, fade, b_x_level, new,
-// new_x_last, fav_x_sess, nz_le3, old_share.
-const MU = [2.046495, 2.053134, 0.016294, 0.015594, 0.007029, 0.343197, 0.052467, 13.89871, 1.551636, 11.931613, 1.964741, 3.50054, 1.447745, 0.261212, 0.045848, 0.095484, 0.239515, 0.867821, 0.095484, 0.452244];
-const SD = [0.671468, 0.68228, 0.101134, 0.152121, 0.126384, 0.217164, 0.029847, 7.748136, 0.686942, 4.02776, 1.499262, 0.571093, 0.685733, 0.744348, 0.251906, 0.293882, 0.750522, 0.8429, 0.293882, 0.369869];
-const W = [0.330074, 0.577916, 0.271242, -0.216912, 0.007813, -0.669611, 0.359902, 0.170783, -0.069559, 0.297841, -0.120335, -0.026957, -0.305394, 0.083826, 0.637585, 0.005033, 0.07922, -0.027665, 0.005033, -0.130979];
-const B0 = -4.503154;
+// new_x_last, fav_x_sess, nz_le3, old_share, accel, peak_rec, last_share,
+// up_frac, wk_ratio, cv.
+const MU = [2.046495, 2.053134, 0.016294, 0.015594, 0.007029, 0.343197, 0.052467, 13.898710, 1.551636, 11.931613, 1.964741, 3.500540, 1.447745, 0.261212, 0.045848, 0.095484, 0.239515, 0.867821, 0.095484, 0.452244, -0.000699, 0.579785, 0.142685, 0.455682, 0.469517, 0.389075];
+const SD = [0.671468, 0.682280, 0.101134, 0.152121, 0.126384, 0.217164, 0.029847, 7.748136, 0.686942, 4.027760, 1.499262, 0.571093, 0.685733, 0.744348, 0.251906, 0.293882, 0.750522, 0.842900, 0.293882, 0.369869, 0.108177, 0.362476, 0.178759, 0.193915, 0.838766, 0.441532];
+const W = [0.316358, 0.420768, 0.129263, -0.117671, 0.019608, -0.662772, 0.333422, 0.171795, 0.005334, 0.332532, -0.216810, 0.090832, -0.293755, 0.072645, 0.589505, -0.066403, 0.020688, -0.017807, -0.066403, -0.092625, -0.286318, 0.311060, 0.499215, -0.050060, -0.063664, 0.068913];
+const B0 = -4.402096;
 
 // A game with 3 or fewer days of history gets this much subtracted from its
 // log-odds: a launch-day level is mostly noise, and in the practice data
@@ -36,8 +41,11 @@ const B0 = -4.503154;
 const NEW_PENALTY = 1.8;
 // Only games whose breakout probability clears this bar are listed. The bar
 // keeps quiet weeks short (2 breakouts -> a long list dilutes the score)
-// while viral weeks still fill up to 10 picks.
-const PROB_BAR = 0.15;
+// while viral weeks still fill up to 10 picks. Raised 0.15 -> 0.18 in
+// revision 2: the sharper features price probabilities better, so a higher
+// bar cuts more false positives in quiet weeks without starving viral ones
+// (LOCO mean 0.668 -> 0.687, still 11/12 passing 0.4).
+const PROB_BAR = 0.18;
 const MAX_PICKS = 10;
 // Platform drift below this -> no-breakout week -> empty list.
 const PLATFORM_GATE = 1.075;
@@ -142,6 +150,36 @@ function features(g) {
   const isNew = age <= 3 ? 1 : 0;
   const logLast3 = log10(last3 + 1);
 
+  // --- new in revision 2: six recency/shape features -----------------------
+  // accel: late-window slope minus whole-window slope. A launch whose
+  // growth is already decelerating (negative accel) is fading, not breaking
+  // out; a game still accelerating late in the window is the opposite.
+  const accel = b7 - b;
+  // peak_rec: where the biggest day sits in the window, 0 = first day,
+  // 1 = last day. A peak on the final day is live momentum; a peak a week
+  // ago that never repeated is a spent spike.
+  const peakIdx = dv.length === 0 ? 0 : dv.indexOf(maxDay);
+  const peakRec = n <= 1 ? 0 : peakIdx / (n - 1);
+  // last_share: the last day's share of the 14-day total. Breakouts in the
+  // practice data concentrate visits at the end of the window (a game
+  // already running hot on snapshot day); flat games spread them evenly.
+  const lastShare = last / Math.max(1, sum14);
+  // up_frac: fraction of day-to-day moves that go up. Steady climbers beat
+  // sawtooth series with the same slope.
+  const upFrac = ratios.length === 0 ? 0 : ratios.filter((r) => r > 0).length / ratios.length;
+  // wk_ratio: log ratio of the last week's mean to the first week's mean —
+  // the same drift the platform gate measures, per game.
+  const wkRatio = log10((meanOf(dv.slice(7)) + 1) / (meanOf(dv.slice(0, 7)) + 1));
+  // cv: coefficient of variation of the non-zero days — scale-free
+  // spikiness. A huge cv with a high level is one lucky day, not a trend.
+  let cv = 0;
+  if (nz >= 2) {
+    const mNz = meanOf(nzVal);
+    let vNz = 0;
+    for (const v of nzVal) vNz += (v - mNz) * (v - mNz);
+    cv = Math.sqrt(vNz / nz) / Math.max(1, mNz);
+  }
+
   return [
     logLast3, // 0 log_last3
     log10(last + 1), // 1 log_last
@@ -163,6 +201,12 @@ function features(g) {
     fav * sess, // 17 fav_x_sess
     nz <= 3 ? 1 : 0, // 18 nz_le3
     (visits - sum14) / Math.max(1, visits), // 19 old_share
+    accel, // 20 accel
+    peakRec, // 21 peak_rec
+    lastShare, // 22 last_share
+    upFrac, // 23 up_frac
+    wkRatio, // 24 wk_ratio
+    cv, // 25 cv
   ];
 }
 

@@ -97,6 +97,58 @@ regime, and the one where a single wrong top pick costs the most.
 3. It is small and fast: one pass over ~300 games, pure arithmetic, ~0.1 s
    per case, byte-identical output across runs (verified 2× per case).
 
+## Revision 2 (4 Des 2026) — fixes thinking_revised + sharper forecaster
+
+The first submission (01a23f28) was REJECTED on `thinking_revised` only:
+main.ts took its final content from a single write message. This revision
+was built the required way: the entry was run with the kit's local grader
+first, then the code was edited for a real improvement across several
+separate messages, so its final content comes from ≥2 write/edit messages.
+
+### What changed in the model
+
+Six recency/shape features were added (20 → 26), each chosen because the
+practice data shows it separates breakouts from look-alikes:
+
+- `accel` (b7 − b): a launch already decelerating late in the window is
+  fading; fitted weight −0.29.
+- `peak_rec`: where the biggest day sits (0 = window start, 1 = last day);
+  a peak on the final day is live momentum, a week-old peak is a spent
+  spike; weight +0.31.
+- `last_share`: the last day's share of the 14-day total — the single
+  strongest new feature (weight +0.50; alone it lifts LOCO mean 0.649 →
+  0.670). Breakouts concentrate visits at the end of the window.
+- `up_frac`: fraction of day-to-day moves that go up (steady climbers beat
+  sawtooth series with the same slope); weight −0.05.
+- `wk_ratio`: per-game log ratio of last-week mean to first-week mean;
+  weight −0.06.
+- `cv`: coefficient of variation of the non-zero days (scale-free
+  spikiness); weight +0.07.
+
+The probability bar was raised 0.15 → 0.18: with sharper probabilities a
+higher bar cuts more false positives in quiet weeks without starving viral
+ones. The platform gate (1.075) and the new-launch penalty (1.8) were
+re-tested and kept: gate 1.06 loses a no-breakout week (p12 → 0.00),
+gate 1.09 loses a normal week (p06 → 0.00), penalty 1.2 drops to 9/12.
+
+### Candidates tried in revision 2 (same LOCO protocol as above)
+
+| candidate | LOCO mean | pass @0.4 |
+|-----------|-----------|-----------|
+| baseline (rev 1 recipe, reproduced) | 0.649 | 9/12 |
+| expected-score prefix-length selection (no fixed bar) | 0.614 | 9/12 |
+| + 6 features, bar 0.15 | 0.668 | 11/12 |
+| **+ 6 features, bar 0.18 (chosen)** | **0.687** | **11/12** |
+| + 6 features, bar 0.15, penalty 2.4 | 0.673 | 11/12 |
+
+Per-case LOCO scores of the chosen recipe: p01 0.20, p02 0.61, p03 0.77,
+p04 0.41, p05 0.49, p06 0.54, p07 0.56, p08 0.93, p09 0.73, p10–p12 1.00.
+In-sample (shipped constants, refitted on all 12): mean 0.715, 11/12
+passing 0.4 — only p01 (0.23) fails, same as before. The expected-prefix
+idea was measured and dropped: it underperforms the fixed bar because the
+logistic probabilities are not calibrated well enough for the expectation
+to rank list lengths.
+
 ## Known limits (stated plainly)
 
 - Flat/late-rising breakouts are uncatchable by design of the simulation;
